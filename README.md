@@ -1,6 +1,6 @@
 # Servidor de Impresión y Escáner en Red (Raspberry Pi 3 Model B + HP LaserJet Professional M1132 MFP)
 
-Este manual reúne todo el proceso paso a paso para configurar una **Raspberry Pi 3 Model B** (`pi-printer`) como servidor inalámbrico de impresión y escaneo para una impresora multifunción **HP LaserJet Professional M1132 MFP**, incorporando tanto la guía detallada original como los ajustes reales aplicados en tu sistema (`network-config`, IP fija `125.125.125.11`, perfiles `MIWIFI` y `24G`, compilación de AirSane, soporte para macOS/Windows/Lubuntu/Android, limitación de logs en RAM y limpieza de la microSD).
+Este manual reúne todo el proceso paso a paso para configurar una **Raspberry Pi 3 Model B** (`pi-printer`) con **Raspberry Pi OS Lite (Debian 13 Trixie, 32-bit, kernel 6.18)** como servidor inalámbrico de impresión y escaneo para una impresora multifunción **HP LaserJet Professional M1132 MFP** (USB ID `03f0:042a`), incorporando tanto la guía detallada original como los ajustes reales aplicados en tu sistema (`network-config`, IP fija `125.125.125.11`, perfiles `MIWIFI` y `24G`, correcciones USB/HPLIP para Debian 13, compilación de AirSane, soporte para macOS/Windows/Lubuntu/Android, limitación de logs en RAM y limpieza de la microSD).
 
 ---
 
@@ -119,22 +119,39 @@ sudo nmcli connection up "netplan-wlan0-WIFI_1"
 
 ## 4. Instalación del Servidor de Impresión (CUPS + Plugin HP M1132)
 
-La **HP LaserJet Professional M1132 MFP** requiere obligatoriamente el paquete `hplip` y la descarga de su **plugin propietario de HP** para poder imprimir y escanear.
+La **HP LaserJet Professional M1132 MFP** (USB ID `03f0:042a`) requiere obligatoriamente el paquete `hplip` y su **plugin propietario de HP** para poder imprimir y escanear. En **Debian 13 (Trixie) / kernel 6.18** es además imprescindible aplicar un ajuste de permisos USB y bloquear el módulo `usblp` antes de ejecutar el asistente.
 
-1. Actualiza el sistema e instala los paquetes base:
+1. Actualiza el sistema e instala los paquetes base (en Debian 13 se instala `hplip 3.22.10`):
    ```bash
    sudo apt update && sudo apt upgrade -y
    sudo apt install cups hplip avahi-daemon python3-pyqt5 -y
    ```
 
-2. Añade tu usuario al grupo de administración de impresoras y abre el acceso remoto a CUPS en tu red local:
+2. **Desbloqueo del puerto USB y permisos (corrección crítica para Debian 13 / kernel 6.18):**
+   En Debian 13 con kernel 6.18, el módulo `usblp` secuestra la impresora y provoca el error `Unable to communicate with device (code=12)`. Bloquéalo permanentemente, añade una regla `udev` explícita para el dispositivo `03f0:042a` y añade tu usuario a los grupos `lp`, `lpadmin` y `scanner`:
    ```bash
-   sudo usermod -a -G lpadmin $USER
+   # Descargar usblp en caliente y bloquearlo para futuros arranques
+   sudo modprobe -r usblp || true
+   echo "blacklist usblp" | sudo tee /etc/modprobe.d/blacklist-usblp.conf
+
+   # Permisos USB explícitos para HP LaserJet Professional M1132 MFP (03f0:042a)
+   echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="03f0", ATTR{idProduct}=="042a", MODE="0666", GROUP="lp"' | sudo tee /etc/udev/rules.d/99-hp-m1132.rules
+
+   # Añadir el usuario pi a los grupos de impresión y escaneo
+   sudo usermod -a -G lp,lpadmin,scanner pi
+
+   # Recargar y aplicar reglas udev
+   sudo udevadm control --reload-rules && sudo udevadm trigger
+   ```
+   *(Cierra y vuelve a abrir la sesión SSH para que los nuevos grupos se apliquen correctamente. Con la impresora encendida y conectada por USB, puedes confirmar que HPLIP la ve ejecutando `sudo hp-probe -b usb`).*
+
+3. **Abre el acceso remoto y la compartición en CUPS:**
+   ```bash
    sudo cupsctl --remote-admin --remote-any --share-printers
    sudo systemctl restart cups
    ```
 
-3. **Ejecuta el asistente de HP con la impresora conectada por USB y encendida:**
+4. **Ejecuta el asistente de HP con la impresora conectada por USB y encendida:**
    ```bash
    sudo hp-setup -i
    ```
@@ -145,11 +162,28 @@ La **HP LaserJet Professional M1132 MFP** requiere obligatoriamente el paquete `
    * **Licencia:** escribe `y` para aceptar los términos.
    * **Nombre de la impresora:** escribe un nombre limpio sin espacios, por ejemplo `HP_M1132`, y confirma el resto de opciones por defecto.
 
-4. **Verificar que la impresora esté compartida en red:**
-   * Abre el navegador de tu ordenador y entra en `https://125.125.125.11:631` (acepta la advertencia de seguridad del certificado autofirmado).
-   * Ve a la pestaña **Printers** y haz clic en **HP_M1132**.
-   * En el desplegable **Administration**, selecciona **Modify Printer** (introduce tu usuario `pi` y contraseña).
-   * Pulsa **Continue** en las dos primeras pantallas; en la tercera, asegúrate de que la casilla **Share This Printer** esté marcada y pulsa **Continue > Modify Printer**.
+   > **Si la descarga automática del plugin falla o se queda al 0%:** instala el plugin propietario de forma manual descargando la versión correspondiente (`3.22.10` en Debian 13) desde **OpenPrinting** y apuntando `hp-plugin` al archivo local:
+   > ```bash
+   > cd ~
+   > wget https://www.openprinting.org/download/printdriver/auxfiles/HP/plugins/hplip-3.22.10-plugin.run
+   > wget https://www.openprinting.org/download/printdriver/auxfiles/HP/plugins/hplip-3.22.10-plugin.run.asc
+   > sudo hp-plugin -i
+   > ```
+   > En el asistente de `hp-plugin -i`, elige la opción **`p`** (*Specify a path to the plugin file*), indica la ruta del archivo `hplip-3.22.10-plugin.run` descargado y acepta la licencia (`y`). Después borra los dos archivos temporales (`rm -f ~/hplip-3.22.10-plugin.run*`).
+
+5. **Verificar que la impresora esté compartida en red:**
+   * **Por terminal (comprueba el nombre exacto de la cola y activa `printer-is-shared=true`):**
+     ```bash
+     lpstat -p -d
+     # Sustituye HP_M1132 si tu cola se llama HP_LaserJet_Professional_M1132_MFP
+     sudo lpadmin -p HP_M1132 -o printer-is-shared=true
+     lpoptions -p HP_M1132 | grep -o 'printer-is-shared=[^ ]*'
+     ```
+   * **Desde el navegador:**
+     * Entra en `https://125.125.125.11:631` (acepta la advertencia de seguridad del certificado autofirmado).
+     * Ve a la pestaña **Printers** y haz clic en **HP_M1132** (o `HP_LaserJet_Professional_M1132_MFP`).
+     * En el desplegable **Administration**, selecciona **Modify Printer** (introduce tu usuario `pi` y contraseña).
+     * Pulsa **Continue** en las dos primeras pantallas; en la tercera, asegúrate de que la casilla **Share This Printer** esté marcada y pulsa **Continue > Modify Printer**.
 
 ---
 
@@ -177,13 +211,13 @@ Con **AirSane**, la Raspberry Pi publica el escáner USB de tu HP M1132 usando e
    cd ~ && rm -rf AirSane
    ```
 
-4. Con la impresora conectada por USB, comprueba que SANE detecta el escáner y reinicia los servicios:
+4. Con la impresora conectada por USB, comprueba que SANE detecta el escáner y verifica los servicios en conjunto:
    ```bash
    scanimage -L
-   sudo systemctl restart cups airsaned
-   systemctl is-active cups airsaned
+   sudo systemctl restart cups airsaned avahi-daemon
+   systemctl is-active cups airsaned avahi-daemon
    ```
-   *(El comando `scanimage -L` debe mostrar `device 'hpaio:/usb/HP_LaserJet_Professional_M1132_MFP?serial=...'` y `systemctl is-active` debe devolver `active` dos veces).*
+   *(El comando `scanimage -L` debe mostrar `device 'hpaio:/usb/HP_LaserJet_Professional_M1132_MFP?serial=...'` y `systemctl is-active` debe devolver `active` tres veces).*
 
 ---
 
